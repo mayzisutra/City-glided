@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>City Glide</title>
+<script>window.CESIUM_BASE_URL="https://cdn.jsdelivr.net/npm/cesium@1.126.0/Build/Cesium/";</script>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.126.0/Build/Cesium/Cesium.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.126.0/Build/Cesium/Widgets/widgets.css">
+<style>
+html,body,#map{margin:0;width:100%;height:100%;overflow:hidden;background:#111;color:#fff;font-family:system-ui,sans-serif}
+body{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+button,select,input{font:600 16px system-ui;border-radius:12px;border:0;padding:12px}
+button{background:#000a;color:#fff;border:1px solid #fff5}
+button.on{background:#2b7fff}
+#menu{position:fixed;inset:0;z-index:20;background:#111;display:flex;flex-direction:column;gap:12px;justify-content:center;padding:24px}
+#menu input,#menu select{background:#fff;color:#000}
+#start{background:#2b7fff}
+.hud{position:fixed;z-index:10;display:none;gap:10px}
+#top{top:calc(8px + env(safe-area-inset-top));left:8px;right:8px;justify-content:space-between;align-items:center}
+#steer{left:12px;bottom:calc(56px + env(safe-area-inset-bottom))}
+#pedals{right:12px;bottom:calc(56px + env(safe-area-inset-bottom));flex-direction:column}
+.pad{width:76px;height:76px;border-radius:50%;font-size:20px;touch-action:none}
+#gmaps{position:fixed;left:8px;bottom:calc(4px + env(safe-area-inset-bottom));z-index:11;font:500 16px Roboto,system-ui;text-shadow:0 0 3px #000;pointer-events:none;display:none}
+.cesium-viewer-bottom{left:110px!important;bottom:env(safe-area-inset-bottom)!important}
+#err{color:#ff8a8a;min-height:1.2em}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="menu">
+  <h1>City Glide</h1>
+  <input id="key" type="password" placeholder="Paste your Google Map Tiles API key" autocomplete="off">
+  <select id="city"></select>
+  <button id="start">Start driving</button>
+  <div id="err"></div>
+  <small>Your key is saved only in this browser.</small>
+</div>
+<div class="hud" id="top">
+  <button id="back">Cities</button>
+  <b id="speed">0 mph</b>
+  <button id="view">Fly higher</button>
+</div>
+<div class="hud" id="steer"><button class="pad" data-k="left">◀</button><button class="pad" data-k="right">▶</button></div>
+<div class="hud" id="pedals"><button class="pad" data-k="go">GO</button><button class="pad" data-k="stop">BRAKE</button></div>
+<div id="gmaps">Google Maps</div>
+<script>
+// name: [lat, lon, heading in degrees, rough starting ground height in meters]
+const CITIES={
+  "Chicago, Michigan Ave":[41.8827,-87.6246,0,150],
+  "New York, Park Ave":[40.7549,-73.9758,29,-10],
+  "San Francisco, Embarcadero":[37.7936,-122.3930,320,-28],
+  "Tokyo, Shibuya":[35.6595,139.7005,0,60]
+};
+const $=id=>document.getElementById(id);
+for(const n in CITIES) $("city").add(new Option(n,n));
+try{$("key").value=localStorage.getItem("glideKey")||""}catch(e){}
+
+const keys={};
+let viewer,tiles,car,running=false,high=false;
+
+document.querySelectorAll(".pad").forEach(b=>{
+  const set=v=>{keys[b.dataset.k]=v;b.classList.toggle("on",v)};
+  b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);set(true)};
+  b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>set(false);
+  b.oncontextmenu=e=>e.preventDefault();
+});
+const KEYMAP={ArrowUp:"go",ArrowDown:"stop",ArrowLeft:"left",ArrowRight:"right"};
+addEventListener("keydown",e=>{if(KEYMAP[e.key])keys[KEYMAP[e.key]]=true});
+addEventListener("keyup",e=>{if(KEYMAP[e.key])keys[KEYMAP[e.key]]=false});
+
+function hud(on){
+  document.querySelectorAll(".hud").forEach(h=>h.style.display=on?"flex":"none");
+  $("gmaps").style.display=on?"block":"none";
+  $("menu").style.display=on?"none":"flex";
+  running=on;
+}
+function reset(){
+  const [lat,lon,head,base]=CITIES[$("city").value];
+  car={lat,lon,heading:head*Math.PI/180,speed:0,ground:base,found:false,blocked:0,timer:0,lift:high?60:3,smooth:base+80};
+}
+
+$("start").onclick=async()=>{
+  const key=$("key").value.trim();
+  if(!key){$("err").textContent="Paste your API key first.";return}
+  $("err").textContent="Loading…";$("start").disabled=true;
+  try{
+    if(!viewer){
+      viewer=new Cesium.Viewer("map",{globe:false,baseLayer:false,baseLayerPicker:false,geocoder:false,homeButton:false,
+        sceneModePicker:false,navigationHelpButton:false,animation:false,timeline:false,fullscreenButton:false,
+        infoBox:false,selectionIndicator:false});
+      viewer.scene.screenSpaceCameraController.enableInputs=false;
+      viewer.scene.skyAtmosphere.show=true;
+      viewer.clock.onTick.addEventListener(tick);
+    }
+    if(!tiles){
+      tiles=viewer.scene.primitives.add(await Cesium.Cesium3DTileset.fromUrl(
+        "https://tile.googleapis.com/v1/3dtiles/root.json?key="+encodeURIComponent(key),
+        {showCreditsOnScreen:true,maximumScreenSpaceError:20}));
+      try{localStorage.setItem("glideKey",key)}catch(e){}
+    }
+    reset();hud(true);$("err").textContent="";
+  }catch(e){
+    $("err").textContent="Couldn't load the map. Check that the key is right, Map Tiles API is enabled and billing is on.";
+  }
+  $("start").disabled=false;
+};
+$("back").onclick=()=>hud(false);
+$("view").onclick=()=>{high=!high;car.lift=high?60:3;$("view").textContent=high?"Street level":"Fly higher"};
+
+let last=performance.now();
+function tick(){
+  const now=performance.now(),dt=Math.min((now-last)/1000,0.05);last=now;
+  if(!running)return;
+  // speed in meters per second
+  if(keys.go) car.speed+=7*dt; else car.speed-=2*dt;
+  if(keys.stop) car.speed-=18*dt;
+  car.speed=Math.max(0,Math.min(car.speed,high?45:22));
+  car.heading+=((keys.right?1:0)-(keys.left?1:0))*0.9*dt;
+
+  const d=car.speed*dt,R=6378137;
+  car.lat+=d*Math.cos(car.heading)/R*180/Math.PI;
+  car.lon+=d*Math.sin(car.heading)/(R*Math.cos(car.lat*Math.PI/180))*180/Math.PI;
+
+  // follow the ground, ignoring sudden jumps from trees, bridges and signs
+  car.timer+=dt;
+  if(car.timer>0.15&&viewer.scene.sampleHeightSupported){
+    const h=viewer.scene.sampleHeight(Cesium.Cartographic.fromDegrees(car.lon,car.lat));
+    if(h!==undefined){
+      if(!car.found||h<car.ground+3||car.blocked>2){car.ground=h;car.found=true;car.blocked=0}
+      else car.blocked+=car.timer;
+    }
+    car.timer=0;
+  }
+  car.smooth+=(car.ground+car.lift-car.smooth)*Math.min(1,dt*4);
+
+  viewer.camera.setView({
+    destination:Cesium.Cartesian3.fromDegrees(car.lon,car.lat,car.smooth),
+    orientation:{heading:car.heading,pitch:high?-0.3:0,roll:0}
+  });
+  $("speed").textContent=Math.round(car.speed*2.237)+" mph";
+}
+</script>
+</body>
+</html>
